@@ -115,6 +115,7 @@ jobs:
         DRIVER_VERSION: ${{ steps.dynamic.outputs.version }}
       run: |
         export VCPKG_ROOT='C:\vcpkg-odbc'
+        set -o pipefail
         cmake -S . -B build \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=Release \
@@ -130,8 +131,8 @@ jobs:
           -DODBC_INTEGRATION_TESTING=OFF \
           -DCLIENT_LIBRARY_INTEGRATION_TESTING=OFF \
           -DBQ_DRIVER_INTEGRATION_TESTS=OFF \
-          -DPROJECT_VERSION="${DRIVER_VERSION}"
-        cmake --build build --config Release --parallel
+          -DPROJECT_VERSION="${DRIVER_VERSION}" 2>&1 | tee build-output.log
+        cmake --build build --config Release --parallel 2>&1 | tee -a build-output.log
 
     # Complete cache: saved once, then reused as is (exact key hit).
     - name: Save vcpkg binaries
@@ -149,6 +150,25 @@ jobs:
       with:
         path: ${{ runner.temp }}/vcpkg-cache
         key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}-${{ github.run_id }}
+
+    # Run annotations can be read without signing in to GitHub, unlike the job
+    # log: copy the end of each relevant log there.
+    - name: Report build errors as annotations
+      if: failure()
+      shell: bash
+      run: |
+        annotate() {
+          local title="$1" file="$2"
+          [ -s "$file" ] || return 0
+          local body
+          body=$(tail -n 60 "$file" | sed -e 's/%/%25/g' -e 's/\r//g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=${title}::${body}"
+        }
+        annotate "Build output" build-output.log
+        annotate "vcpkg manifest install" build/vcpkg-manifest-install.log
+        for f in $(ls -t /c/vcpkg-odbc/buildtrees/*/*-err.log /c/vcpkg-odbc/buildtrees/*/*-out.log 2>/dev/null | head -n 4); do
+          annotate "$(basename "$(dirname "$f")")/$(basename "$f")" "$f"
+        done
 
     # vcpkg only prints the paths of its logs: attach them to the run.
     - name: Upload vcpkg logs on failure
