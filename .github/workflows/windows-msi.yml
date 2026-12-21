@@ -53,7 +53,15 @@ jobs:
           exit 1
         fi
         echo "version=$version" >> "${GITHUB_OUTPUT}"
-        echo "vcpkg-version=$(cat ci/etc/vcpkg-version.txt)" >> "${GITHUB_OUTPUT}"
+        # vcpkg itself is pinned to the builtin-baseline of vcpkg.json: the
+        # ports are built at that baseline anyway, and newer vcpkg scripts with
+        # these older ports break some builds (boost-locale).
+        baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]\{40\}\)".*/\1/p' vcpkg.json)
+        if [ -z "$baseline" ]; then
+          echo "No builtin-baseline found in vcpkg.json" >&2
+          exit 1
+        fi
+        echo "vcpkg-commit=$baseline" >> "${GITHUB_OUTPUT}"
         echo "VCPKG_BINARY_SOURCES=clear;files,${RUNNER_TEMP}\\vcpkg-cache,readwrite" >> "${GITHUB_ENV}"
 
     - name: Install CMake and Ninja
@@ -74,10 +82,14 @@ jobs:
     - name: Download and bootstrap vcpkg
       shell: bash
       env:
-        VCPKG_VERSION: ${{ steps.dynamic.outputs.vcpkg-version }}
+        VCPKG_COMMIT: ${{ steps.dynamic.outputs.vcpkg-commit }}
       run: |
         # Short path: some vcpkg ports fail on long Windows paths.
-        git clone --branch "$VCPKG_VERSION" https://github.com/microsoft/vcpkg.git /c/vcpkg-odbc
+        git clone https://github.com/microsoft/vcpkg.git /c/vcpkg-odbc
+        # Fetched explicitly: the baseline id may not be on a branch tip.
+        git -C /c/vcpkg-odbc fetch --quiet origin "$VCPKG_COMMIT"
+        git -C /c/vcpkg-odbc checkout --quiet --detach FETCH_HEAD
+        git -C /c/vcpkg-odbc log -1 --format='vcpkg at %h (%ad) %s' 
         /c/vcpkg-odbc/bootstrap-vcpkg.sh -disableMetrics
 
     - name: Restore cached vcpkg binaries
@@ -85,10 +97,10 @@ jobs:
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ runner.temp }}/vcpkg-cache
-        key: vcpkg-msi-x64-${{ hashFiles('vcpkg.json', 'ci/etc/vcpkg-version.txt', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}
+        key: vcpkg-msi-x64-v2-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}
         restore-keys: |
-          vcpkg-msi-x64-${{ hashFiles('vcpkg.json', 'ci/etc/vcpkg-version.txt', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}-
-          vcpkg-msi-x64-
+          vcpkg-msi-x64-v2-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}-
+          vcpkg-msi-x64-v2-
 
     - uses: ilammy/msvc-dev-cmd@cec98b9d092141f74527d0afa6feb2af698cfe89 # v1.12.1
       with:
@@ -137,6 +149,19 @@ jobs:
       with:
         path: ${{ runner.temp }}/vcpkg-cache
         key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}-${{ github.run_id }}
+
+    # vcpkg only prints the paths of its logs: attach them to the run.
+    - name: Upload vcpkg logs on failure
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: vcpkg-logs-${{ github.run_number }}
+        path: |
+          C:/vcpkg-odbc/buildtrees/*/*.log
+          build/vcpkg-manifest-install.log
+          build/CMakeFiles/CMakeConfigureLog.yaml
+        if-no-files-found: ignore
+        retention-days: 7
 
     - name: Copy the driver into the installer
       shell: bash
