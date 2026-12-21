@@ -36,6 +36,8 @@ jobs:
     env:
       DRIVER_ARCH: x64
       VCPKG_TRIPLET: x64-windows-static
+      # microsoft/vcpkg master on 2026-12-21.
+      VCPKG_COMMIT: 5e414067b97f3bf65f33057b407bc51e56abf413
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       with:
@@ -53,9 +55,14 @@ jobs:
           exit 1
         fi
         echo "version=$version" >> "${GITHUB_OUTPUT}"
-        # Same vcpkg as the official workflows: the version constraints of
-        # vcpkg.json (grpc>=1.84...) need a recent version database.
-        echo "vcpkg-version=$(cat ci/etc/vcpkg-version.txt)" >> "${GITHUB_OUTPUT}"
+        # vcpkg pinned to a full master commit (VCPKG_COMMIT above): the
+        # constraints of vcpkg.json (grpc>=1.84...) need a recent version
+        # database, and a moving branch would change the build silently.
+        if ! [[ "$VCPKG_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "VCPKG_COMMIT must be a full 40-character commit, got '$VCPKG_COMMIT'" >&2
+          exit 1
+        fi
+        echo "vcpkg-version=$VCPKG_COMMIT" >> "${GITHUB_OUTPUT}"
         echo "VCPKG_BINARY_SOURCES=clear;files,${RUNNER_TEMP}\\vcpkg-cache,readwrite" >> "${GITHUB_ENV}"
 
     - name: Install CMake and Ninja
@@ -79,7 +86,10 @@ jobs:
         VCPKG_VERSION: ${{ steps.dynamic.outputs.vcpkg-version }}
       run: |
         # Short path: some vcpkg ports fail on long Windows paths.
-        git clone --branch "$VCPKG_VERSION" https://github.com/microsoft/vcpkg.git /c/vcpkg-odbc
+        git init -q /c/vcpkg-odbc
+        git -C /c/vcpkg-odbc remote add origin https://github.com/microsoft/vcpkg.git
+        git -C /c/vcpkg-odbc fetch -q origin "$VCPKG_VERSION"
+        git -C /c/vcpkg-odbc checkout -q --detach FETCH_HEAD
         git -C /c/vcpkg-odbc log -1 --format='vcpkg at %h (%ad) %s' 
         /c/vcpkg-odbc/bootstrap-vcpkg.sh -disableMetrics
 
@@ -88,9 +98,9 @@ jobs:
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ runner.temp }}/vcpkg-cache
-        key: vcpkg-msi-x64-v2-${{ hashFiles('vcpkg.json', 'ci/etc/vcpkg-version.txt', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}
+        key: vcpkg-msi-x64-v2-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}-${{ env.VCPKG_COMMIT }}
         restore-keys: |
-          vcpkg-msi-x64-v2-${{ hashFiles('vcpkg.json', 'ci/etc/vcpkg-version.txt', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}-
+          vcpkg-msi-x64-v2-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}-${{ env.VCPKG_COMMIT }}-
           vcpkg-msi-x64-v2-
 
     - uses: ilammy/msvc-dev-cmd@cec98b9d092141f74527d0afa6feb2af698cfe89 # v1.12.1
@@ -148,12 +158,17 @@ jobs:
       if: failure()
       shell: bash
       run: |
+        # An annotation keeps 4 KB only: send the error lines with their
+        # context, long lines cut, split over several annotations.
         annotate() {
           local title="$1" file="$2"
           [ -s "$file" ] || return 0
-          local body
-          body=$(tail -n 60 "$file" | sed -e 's/%/%25/g' -e 's/\r//g' | awk '{printf "%s%%0A", $0}')
-          echo "::error title=${title}::${body}"
+          { grep -a -i -E -B 2 -A 14 'CMake Error|error [A-Z]+[0-9]+|error:|fatal' "$file" || tail -n 40 "$file"; } \
+            | sed -e 's/\r//g' | cut -c1-300 | head -n 200 \
+            | awk -v t="$title" '
+                function flush() { if (body != "") { n++; printf "::error title=%s (%d)::%s\n", t, n, body; body = ""; len = 0 } }
+                { gsub(/%/, "%25"); if (len + length($0) > 3500) flush(); body = body $0 "%0A"; len += length($0) + 3 }
+                END { flush() }'
         }
         annotate "Build output" build-output.log
         annotate "vcpkg manifest install" build/vcpkg-manifest-install.log
