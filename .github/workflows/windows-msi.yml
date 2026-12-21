@@ -38,6 +38,7 @@ jobs:
       VCPKG_TRIPLET: x64-windows-static
       # microsoft/vcpkg master on 2026-12-21.
       VCPKG_COMMIT: 5e414067b97f3bf65f33057b407bc51e56abf413
+      VCPKG_FORCE_SYSTEM_BINARIES: "1"
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       with:
@@ -68,7 +69,9 @@ jobs:
     - name: Install CMake and Ninja
       uses: lukka/get-cmake@e6906078ebd1ccb8ce51ab4626ac46a1b5a517e3 # v4.4.0
       with:
-        cmakeVersion: "3.29.0"
+        # vcpkg uses this CMake too (VCPKG_FORCE_SYSTEM_BINARIES): the 4.5
+        # it downloads rejects the source_group() of Boost 1.90 boost-locale.
+        cmakeVersion: "4.2.1"
 
     - name: Install WiX Toolset 3
       shell: pwsh
