@@ -1,0 +1,137 @@
+# ══════════════════════════════════════════════════════════════════════════════
+#  BigQuery ODBC driver — Windows x64 MSI build
+#
+#  Same steps as .github/workflows/windows-release.yml (CMake + vcpkg static
+#  build, then the WiX project in ci/installer), without the integration tests,
+#  which need Google's own GCP secrets.
+#
+#  Runner: a Windows machine with a GitLab Runner using the shell executor
+#  (PowerShell), tagged $WINDOWS_RUNNER_TAG, with:
+#    - Visual Studio 2022 or its Build Tools: "Desktop development with C++"
+#      (MSVC x64 tools, Windows SDK, "C++ CMake tools for Windows")
+#    - WiX Toolset 3.11 (needs .NET Framework 3.5)
+#    - Git
+#    - about 40 GB free: vcpkg compiles gRPC, Arrow, google-cloud-cpp...
+#  The first build takes 1 to 3 hours. vcpkg binaries are then kept on the
+#  runner ($VCPKG_BINARY_CACHE) and later builds take a few minutes.
+#
+#  When: on a tag, or from "Run pipeline"; started by hand on a branch push.
+#  The MSI is a job artifact: ODBCDriverforBigQuery_windows_x64_<version>.msi
+#
+#  Version: DRIVER_VERSION if set (x.y.z), else 100.100.<pipeline number>, so
+#  that each MSI upgrades the previous one.
+# ══════════════════════════════════════════════════════════════════════════════
+
+stages:
+  - build
+
+variables:
+  WINDOWS_RUNNER_TAG: windows_2019
+  DRIVER_ARCH: x64
+  VCPKG_TRIPLET: x64-windows-static
+  # Kept between pipelines on the runner: short paths, vcpkg breaks on long ones
+  VCPKG_DIR: C:\vcpkg-odbc
+  VCPKG_BINARY_CACHE: C:\vcpkg-odbc-cache
+  GIT_DEPTH: "1"
+
+build:msi:
+  stage: build
+  tags:
+    - $WINDOWS_RUNNER_TAG
+  timeout: 4h
+  rules:
+    - if: $CI_COMMIT_TAG || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_COMMIT_BRANCH
+      when: manual
+  script:
+    - |
+      $ErrorActionPreference = "Stop"
+      function Invoke-Native {
+        param([string]$File, [string[]]$Arguments)
+        & $File @Arguments
+        if ($LASTEXITCODE -ne 0) { throw "$File failed with exit code $LASTEXITCODE" }
+      }
+
+      # ── Version ──────────────────────────────────────────────────────────
+      $version = if ($env:DRIVER_VERSION) { $env:DRIVER_VERSION } else { "100.100.$env:CI_PIPELINE_IID" }
+      if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "DRIVER_VERSION must look like 1.2.3, got '$version'" }
+      Write-Host "Driver version: $version"
+
+      # ── Visual Studio developer environment (MSVC, CMake, Ninja, MSBuild) ─
+      $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+      if (-not (Test-Path $vswhere)) { throw "Visual Studio 2022 or its Build Tools is not installed on this runner" }
+      $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      if (-not $vs) { throw "Visual Studio has no MSVC x64 tools (workload Desktop development with C++)" }
+      Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+      Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+      Set-Location $env:CI_PROJECT_DIR
+      foreach ($tool in "cl", "cmake", "ninja", "msbuild") {
+        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool not found: add the component 'C++ CMake tools for Windows'" }
+      }
+
+      # ── WiX 3.11 ─────────────────────────────────────────────────────────
+      $wixTargets = "${env:ProgramFiles(x86)}\MSBuild\Microsoft\WiX\v3.x\Wix.targets"
+      if (-not (Test-Path $wixTargets)) { throw "WiX Toolset 3.11 is not installed ($wixTargets missing)" }
+
+      # ── vcpkg (kept on the runner) ───────────────────────────────────────
+      $vcpkgRef = (Get-Content ci\etc\vcpkg-version.txt -Raw).Trim()
+      if (-not (Test-Path "$env:VCPKG_DIR\.git")) {
+        Invoke-Native git @("clone", "https://github.com/microsoft/vcpkg.git", $env:VCPKG_DIR)
+      }
+      Invoke-Native git @("-C", $env:VCPKG_DIR, "fetch", "--quiet", "origin", $vcpkgRef)
+      Invoke-Native git @("-C", $env:VCPKG_DIR, "checkout", "--quiet", "--force", "FETCH_HEAD")
+      Invoke-Native "$env:VCPKG_DIR\bootstrap-vcpkg.bat" @("-disableMetrics")
+      New-Item -ItemType Directory -Force $env:VCPKG_BINARY_CACHE | Out-Null
+      $env:VCPKG_ROOT = $env:VCPKG_DIR
+      $env:VCPKG_BINARY_SOURCES = "clear;files,$env:VCPKG_BINARY_CACHE,readwrite"
+
+      # ── Driver build ─────────────────────────────────────────────────────
+      Invoke-Native cmake @(
+        "-S", ".", "-B", "build", "-G", "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DCMAKE_CXX_STANDARD=17",
+        "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_DIR\scripts\buildsystems\vcpkg.cmake",
+        "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=Release",
+        "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=Release",
+        "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=Release",
+        "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET",
+        "-DODBC_EXAMPLES=OFF",
+        "-DODBC_UNIT_TESTING=OFF",
+        "-DODBC_INTEGRATION_TESTING=OFF",
+        "-DCLIENT_LIBRARY_INTEGRATION_TESTING=OFF",
+        "-DBQ_DRIVER_INTEGRATION_TESTS=OFF",
+        "-DPROJECT_VERSION=$version"
+      )
+      Invoke-Native cmake @("--build", "build", "--config", "Release", "--parallel")
+
+      # ── Installer ────────────────────────────────────────────────────────
+      $sourceDir = "build\google\cloud\odbc\Release"
+      $destDir = "ci\installer\files\$env:DRIVER_ARCH\Release"
+      New-Item -ItemType Directory -Force $destDir | Out-Null
+      $dll = "google_cloud_odbc_bq_driver64.dll"
+      if (Test-Path "$sourceDir\$dll") {
+        Copy-Item "$sourceDir\$dll" "$destDir\$dll" -Force
+      } elseif (Test-Path "$sourceDir\google_cloud_odbc_bq_driver.dll") {
+        Copy-Item "$sourceDir\google_cloud_odbc_bq_driver.dll" "$destDir\$dll" -Force
+      } else {
+        throw "Driver DLL not found in $sourceDir"
+      }
+      Copy-Item ci\etc\roots.pem ci\installer\ODBCDriverForBigQuery\Assets\roots.pem -Force
+      & .\ci\installer\ODBCDriverForBigQuery\upgrade_code.ps1 -new_version $version
+      Invoke-Native msbuild @(
+        "ci\installer\ODBCDriverForBigQuery\ODBCDriverForBigQuery.wixproj",
+        "/p:Configuration=Release", "/p:Platform=$env:DRIVER_ARCH"
+      )
+
+      $msiDir = "ci\installer\ODBCDriverForBigQuery\bin\Release\en-us"
+      $msi = Get-ChildItem "$msiDir\*.msi" | Select-Object -First 1
+      if (-not $msi) { throw "No MSI produced in $msiDir" }
+      New-Item -ItemType Directory -Force dist | Out-Null
+      Move-Item $msi.FullName "dist\ODBCDriverforBigQuery_windows_$($env:DRIVER_ARCH)_$version.msi" -Force
+      Get-ChildItem dist
+  artifacts:
+    name: "bigquery-odbc-$CI_COMMIT_REF_SLUG"
+    paths:
+      - dist/*.msi
+    expire_in: 30 days
