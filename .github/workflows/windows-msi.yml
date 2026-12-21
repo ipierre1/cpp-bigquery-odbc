@@ -86,10 +86,10 @@ jobs:
         VCPKG_VERSION: ${{ steps.dynamic.outputs.vcpkg-version }}
       run: |
         # Short path: some vcpkg ports fail on long Windows paths.
-        git init -q /c/vcpkg-odbc
-        git -C /c/vcpkg-odbc remote add origin https://github.com/microsoft/vcpkg.git
-        git -C /c/vcpkg-odbc fetch -q origin "$VCPKG_VERSION"
-        git -C /c/vcpkg-odbc checkout -q --detach FETCH_HEAD
+        # Full history: vcpkg reads the builtin-baseline of vcpkg.json, an
+        # older commit, from it.
+        git clone -q https://github.com/microsoft/vcpkg.git /c/vcpkg-odbc
+        git -C /c/vcpkg-odbc checkout -q --detach "$VCPKG_VERSION"
         git -C /c/vcpkg-odbc log -1 --format='vcpkg at %h (%ad) %s' 
         /c/vcpkg-odbc/bootstrap-vcpkg.sh -disableMetrics
 
