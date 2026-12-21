@@ -1,0 +1,179 @@
+name: Windows MSI (fork build)
+
+# Builds the x64 driver and its MSI on every push, without the integration
+# tests of windows-release.yml (they need Google's GCP secrets and runners).
+# The MSI is attached to the run: Actions > this run > Artifacts.
+#
+# Version: 100.100.<run number>, so that each MSI upgrades the previous one.
+# Run it by hand ("Run workflow") to set another version.
+#
+# The first run compiles gRPC, Arrow and google-cloud-cpp with vcpkg (2 to 4
+# hours on a GitHub-hosted runner). The vcpkg binaries are then cached and
+# later runs take a few minutes.
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Driver version, x.y.z (default 100.100.<run number>)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-msi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msi:
+    name: MSI x64
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      DRIVER_ARCH: x64
+      VCPKG_TRIPLET: x64-windows-static
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
+
+    - name: Version and vcpkg settings
+      id: dynamic
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        version="${INPUT_VERSION:-100.100.${GITHUB_RUN_NUMBER}}"
+        if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Version must look like 1.2.3, got '$version'" >&2
+          exit 1
+        fi
+        echo "version=$version" >> "${GITHUB_OUTPUT}"
+        echo "vcpkg-version=$(cat ci/etc/vcpkg-version.txt)" >> "${GITHUB_OUTPUT}"
+        echo "VCPKG_BINARY_SOURCES=clear;files,${RUNNER_TEMP}\\vcpkg-cache,readwrite" >> "${GITHUB_ENV}"
+
+    - name: Install CMake and Ninja
+      uses: lukka/get-cmake@e6906078ebd1ccb8ce51ab4626ac46a1b5a517e3 # v4.4.0
+      with:
+        cmakeVersion: "3.29.0"
+
+    - name: Install WiX Toolset 3
+      shell: pwsh
+      run: |
+        $targets = "${env:ProgramFiles(x86)}\MSBuild\Microsoft\WiX\v3.x\Wix.targets"
+        if (Test-Path $targets) {
+          Write-Output "WiX already installed"
+        } else {
+          choco install wixtoolset -y --no-progress
+        }
+
+    - name: Download and bootstrap vcpkg
+      shell: bash
+      env:
+        VCPKG_VERSION: ${{ steps.dynamic.outputs.vcpkg-version }}
+      run: |
+        # Short path: some vcpkg ports fail on long Windows paths.
+        git clone --branch "$VCPKG_VERSION" https://github.com/microsoft/vcpkg.git /c/vcpkg-odbc
+        /c/vcpkg-odbc/bootstrap-vcpkg.sh -disableMetrics
+
+    - name: Restore cached vcpkg binaries
+      id: vcpkg-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.temp }}/vcpkg-cache
+        key: vcpkg-msi-x64-${{ hashFiles('vcpkg.json', 'ci/etc/vcpkg-version.txt', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}
+        restore-keys: |
+          vcpkg-msi-x64-${{ hashFiles('vcpkg.json', 'ci/etc/vcpkg-version.txt', 'vcpkg-configuration.json', 'ci/etc/triplets/**') }}-
+          vcpkg-msi-x64-
+
+    - uses: ilammy/msvc-dev-cmd@cec98b9d092141f74527d0afa6feb2af698cfe89 # v1.12.1
+      with:
+        arch: x64
+
+    - name: Build the driver
+      shell: bash
+      # Below the job limit, so that a first build too long for one run still
+      # saves the dependencies compiled so far (next step).
+      timeout-minutes: 320
+      env:
+        DRIVER_VERSION: ${{ steps.dynamic.outputs.version }}
+      run: |
+        export VCPKG_ROOT='C:\vcpkg-odbc'
+        cmake -S . -B build \
+          -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_SHARED_LIBS=ON \
+          -DCMAKE_CXX_STANDARD=17 \
+          -DCMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+          -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="Release" \
+          -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="Release" \
+          -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="Release" \
+          -DVCPKG_TARGET_TRIPLET="${VCPKG_TRIPLET}" \
+          -DODBC_EXAMPLES=OFF \
+          -DODBC_UNIT_TESTING=OFF \
+          -DODBC_INTEGRATION_TESTING=OFF \
+          -DCLIENT_LIBRARY_INTEGRATION_TESTING=OFF \
+          -DBQ_DRIVER_INTEGRATION_TESTS=OFF \
+          -DPROJECT_VERSION="${DRIVER_VERSION}"
+        cmake --build build --config Release --parallel
+
+    # Complete cache: saved once, then reused as is (exact key hit).
+    - name: Save vcpkg binaries
+      if: success() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.temp }}/vcpkg-cache
+        key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+    # Partial cache when the build fails (timeout...): the next run resumes
+    # from the dependencies already compiled instead of starting over.
+    - name: Save partial vcpkg binaries
+      if: failure() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.temp }}/vcpkg-cache
+        key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}-${{ github.run_id }}
+
+    - name: Copy the driver into the installer
+      shell: bash
+      run: |
+        SOURCE_DIR="build/google/cloud/odbc/Release"
+        DEST_DIR="ci/installer/files/${DRIVER_ARCH}/Release"
+        DLL_NAME="google_cloud_odbc_bq_driver64.dll"
+        mkdir -p "$DEST_DIR"
+        if [ -f "$SOURCE_DIR/$DLL_NAME" ]; then
+          cp -v "$SOURCE_DIR/$DLL_NAME" "$DEST_DIR/"
+        elif [ -f "$SOURCE_DIR/google_cloud_odbc_bq_driver.dll" ]; then
+          cp -v "$SOURCE_DIR/google_cloud_odbc_bq_driver.dll" "$DEST_DIR/$DLL_NAME"
+        else
+          echo "Driver DLL not found in $SOURCE_DIR" >&2
+          ls -la "$SOURCE_DIR" || true
+          exit 1
+        fi
+        cp -v ci/etc/roots.pem ci/installer/ODBCDriverForBigQuery/Assets/roots.pem
+
+    - name: Build the MSI (WiX)
+      shell: pwsh
+      env:
+        DRIVER_VERSION: ${{ steps.dynamic.outputs.version }}
+      run: |
+        ./ci/installer/ODBCDriverForBigQuery/upgrade_code.ps1 -new_version "$env:DRIVER_VERSION"
+        msbuild ci\installer\ODBCDriverForBigQuery\ODBCDriverForBigQuery.wixproj /p:Configuration=Release /p:Platform=$env:DRIVER_ARCH
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $msi = Get-ChildItem "ci\installer\ODBCDriverForBigQuery\bin\Release\en-us\*.msi" | Select-Object -First 1
+        if (-not $msi) { Write-Error "No MSI produced"; exit 1 }
+        New-Item -ItemType Directory -Force dist | Out-Null
+        Move-Item $msi.FullName "dist\ODBCDriverforBigQuery_windows_$($env:DRIVER_ARCH)_$($env:DRIVER_VERSION).msi"
+        Get-ChildItem dist
+
+    - name: Upload the MSI
+      uses: actions/upload-artifact@v4
+      with:
+        name: ODBCDriverforBigQuery_windows_x64_${{ steps.dynamic.outputs.version }}
+        path: dist/*.msi
+        if-no-files-found: error
+        retention-days: 30
